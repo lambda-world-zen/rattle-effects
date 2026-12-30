@@ -6,7 +6,7 @@
 
 | Function | What it gives |
 |---|---|
-| `run(stop, effect)` | the effect's ending; the request to stop is looked at before each step |
+| `run(stop, effect)` | the effect's ending; the request to stop is looked at before each unmasked step |
 | `both(stop, a, b)` | both values, or the first side in time that ended without one |
 | `race(stop, a, b)` | whichever ends first, by value or by failure; a side that gives up does not win |
 | `within(stop, long, task)` | the value, or `None` when the time was up; takes no thread |
@@ -21,6 +21,15 @@ A step inside an `Effect` cannot see whether its interpreter was asked to stop, 
 let its two sides run on after a cancellation outside. Passing `Stop` down closes that hole at every depth. It also
 lets tasks borrow from the caller, which an `Effect` cannot. Effects take part through `run`.
 
+## Which result wins at the deadline
+
+`within` waits for the task. A returned value or typed failure stands even
+after expiry. For `Cancelled`, a parent stop observed when handling the result
+wins. Otherwise, if the deadline has elapsed, the result is `Value(None)`,
+even when the task cancelled independently. Earlier cancellation stays
+`Cancelled`. If the deadline overflows the clock, the task runs with the
+parent stop alone.
+
 ## Limits
 
 - **Threads, not fibers.** A `both` of two empty tasks costs 38 to 92 µs on the shared server, nearly all of it the
@@ -33,7 +42,7 @@ lets tasks borrow from the caller, which an `Effect` cannot. Effects take part t
   that has no thread left.
 - **One failure is reported.** A failure that comes after the deciding one, or after a cancellation, is dropped.
 - **Even races are not fair.** The first side runs in the caller's thread and mostly wins (4,774 and 4,983 of 5,000).
-- **Unproved.** Tested on x86-64 Linux with the official compiler only.
+- **Unproved.** Behavior checked on Linux x86-64 and macOS arm64 with `check-all.sh`.
 
 ## Checks
 

@@ -19,6 +19,36 @@ acquiring a resource and owning its release.
 Tasks stop cooperatively. A timeout can wait for a blocking task, and a
 process abort or panic prevents cleanup.
 
+## Composition and cancellation
+
+Compare the composition laws using pure plan builders and uninterrupted
+`run`. A poll can distinguish two plans with the same result. For example,
+a deferred success completes after one poll. Appending `flat_map(Task::pure)`
+adds a step, so a stop at the second poll can cancel the longer plan.
+Each `FnOnce` continuation runs at most once. The `FnMut` generator in
+`traverse` runs once per reached item and can retain state between items.
+
+Keep `Lease::with` short. It holds the slot mutex throughout the callback.
+Re-entering through any clone can deadlock, and waiting delays release.
+The callback receives `&mut R`. If it replaces the value, the finalizer
+receives the replacement and the caller must handle the original.
+After release, all clones return `None`.
+
+## Stack limits
+
+Prefer appending steps or returning the next plan on demand. On Linux
+with a 256 KiB stack, the core check runs a million steps both ways.
+It also runs 100,000 callbacks each owning the next prebuilt plan.
+Giving up such a chain early, or dropping it unrun, releases the nested
+plans one at a time from a per-thread worklist instead of recursively:
+every level is dropped once, outermost first, and a bracket's inner
+release still comes before its outer one. The check does this at depth
+100,000 on 256 KiB, where the earlier recursive release trapped. The only
+order that moved is when a nested plan drops relative to the other values
+its own callback captured; no law states that order. A callback's own
+captures can still recurse if they are deep structures of their own, so
+this gives no portable safe depth for those.
+
 ## Run all three checks
 
 Pass the directory containing the compiler executable `rattle` and its

@@ -14,13 +14,45 @@ type Next<E> = Box<dyn FnOnce(State<E>) -> Plan<E> + Send>;
 // step that closes a region runs inside it and opens what it leads to to cancellation again (bracket's use).
 #[derive(Clone, Copy, PartialEq)]
 enum Gate { Plain, Mask, Unmask }
-struct Step<E> { gate: Gate, next: Next<E> }
-struct Plan<E> {
+struct Step<E: Send + 'static> { gate: Gate, next: Next<E> }
+struct Plan<E: Send + 'static> {
     state: State<E>,
-    steps: VecDeque<Step<E>>,
+    steps: Steps<E>,
 }
 
-pub struct Effect<A, E> {
+// A queue of steps that is given up without being run drops its steps one at a time, never by recursion. A step
+// can hold, in what its closure captured, a whole effect built in advance, and that one more, as deep as it was
+// built: dropped in place, each level would call the next, and 100,000 levels outrun a 256 KiB stack (T55).
+// So while one queue is being dropped on a thread, any queue whose drop that causes hands its steps to the same
+// worklist instead, and the outermost drop runs the list until it is empty. The worklist is last in, first out,
+// and a queue's steps go on it front last, so the order is the one of a drop in place: front to back, each step's
+// own nested steps before its next sibling. That keeps a bracket's inner release before its outer one. What moves
+// is only when a nested queue goes, relative to the other things its closure captured: after them, not between.
+struct Steps<E: Send + 'static>(VecDeque<Step<E>>);
+
+std::thread_local! {
+    static DRAINING: core::cell::Cell<bool> = core::cell::Cell::new(false);
+    static PENDING: core::cell::RefCell<Vec<Box<dyn Send>>> = core::cell::RefCell::new(Vec::new());
+}
+
+impl<E: Send + 'static> Drop for Steps<E> {
+    fn drop(&mut self) {
+        if self.0.is_empty() { return; }
+        // Front last, so that the front is taken first.
+        PENDING.with(|p| {
+            let mut p = p.borrow_mut();
+            while let Some(step) = self.0.pop_back() { p.push(Box::new(step)); }
+        });
+        if DRAINING.with(|d| d.replace(true)) { return; }
+        loop {
+            let next = PENDING.with(|p| p.borrow_mut().pop());
+            match next { Some(step) => drop(step), None => break }
+        }
+        DRAINING.with(|d| d.set(false));
+    }
+}
+
+pub struct Effect<A, E: Send + 'static> {
     plan: Plan<E>,
     output: PhantomData<A>,
 }
@@ -34,11 +66,11 @@ fn take<A: Any>(v: Value) -> A {
 
 impl<A: Any + Send + 'static, E: Send + 'static> Effect<A, E> {
     pub fn pure(a: A) -> Self {
-        Self { plan: Plan { state: Ok(Box::new(a)), steps: VecDeque::new() }, output: PhantomData }
+        Self { plan: Plan { state: Ok(Box::new(a)), steps: Steps(VecDeque::new()) }, output: PhantomData }
     }
 
     pub fn fail(e: E) -> Self {
-        Self { plan: Plan { state: Err(e), steps: VecDeque::new() }, output: PhantomData }
+        Self { plan: Plan { state: Err(e), steps: Steps(VecDeque::new()) }, output: PhantomData }
     }
 
     pub fn defer<F: FnOnce() -> Result<A, E> + Send + 'static>(f: F) -> Self {
@@ -57,7 +89,7 @@ impl<A: Any + Send + 'static, E: Send + 'static> Effect<A, E> {
     fn gated<B: Any + Send + 'static, F: FnOnce(A) -> Effect<B, E> + Send + 'static>(
         mut self, gate: Gate, f: F,
     ) -> Effect<B, E> {
-        self.plan.steps.push_back(Step { gate, next: Box::new(move |s| match s {
+        self.plan.steps.0.push_back(Step { gate, next: Box::new(move |s| match s {
             Ok(v) => f(take::<A>(v)).plan,
             Err(e) => Effect::<B, E>::fail(e).plan,
         }) });
@@ -80,8 +112,8 @@ impl<A: Any + Send + 'static, E: Send + 'static> Effect<A, E> {
     }
 
     pub fn recover<F: FnOnce(E) -> Self + Send + 'static>(mut self, f: F) -> Self {
-        self.plan.steps.push_back(Step { gate: Gate::Plain, next: Box::new(move |s| match s {
-            Ok(v) => Plan { state: Ok(v), steps: VecDeque::new() },
+        self.plan.steps.0.push_back(Step { gate: Gate::Plain, next: Box::new(move |s| match s {
+            Ok(v) => Plan { state: Ok(v), steps: Steps(VecDeque::new()) },
             Err(e) => f(e).plan,
         }) });
         self
@@ -95,16 +127,16 @@ impl<A: Any + Send + 'static, E: Send + 'static> Effect<A, E> {
         // because the steps a step leads to are put in front of it.
         let mut masked: usize = 0;
         loop {
-            if steps.is_empty() { return Some(state.map(|v| take::<A>(v))); }
+            if steps.0.is_empty() { return Some(state.map(|v| take::<A>(v))); }
             if masked == 0 && cancelled() { return None; }
-            let Step { gate, next } = steps.pop_front().unwrap();
+            let Step { gate, next } = steps.0.pop_front().unwrap();
             let inside = masked > 0;
             if inside { masked -= 1; }
             let mut nested = next(state);
             state = nested.state;
-            let n = nested.steps.len();
-            while let Some(step) = nested.steps.pop_back() {
-                steps.push_front(step);
+            let n = nested.steps.0.len();
+            while let Some(step) = nested.steps.0.pop_back() {
+                steps.0.push_front(step);
             }
             // What a step leads to is in the region if the step opens one, or if it is in one and does not close it.
             let leads_masked = gate == Gate::Mask || (inside && !(gate == Gate::Unmask && masked == 0));

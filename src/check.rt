@@ -10,6 +10,36 @@ static CALLS: AtomicUsize = AtomicUsize::new(0);
 fn add(n: usize) -> Task { Task::pure(n + 1) }
 fn twice(n: usize) -> Task { Task::pure(n * 2) }
 
+// Each callback returns the next plan to the interpreter before it runs.
+fn advance(n: usize) -> Task {
+    if n == 1_000_000 { Task::pure(n) } else { Task::pure(n + 1).flat_map(advance) }
+}
+
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+// Each marker knows its level, the outermost highest. Dropped in place, they would go from the outermost in.
+static EXPECT: AtomicUsize = AtomicUsize::new(0);
+static OUT_OF_ORDER: AtomicUsize = AtomicUsize::new(0);
+struct Marker(usize);
+impl Drop for Marker {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::Relaxed);
+        if EXPECT.load(Ordering::Relaxed) != self.0 { OUT_OF_ORDER.fetch_add(1, Ordering::Relaxed); }
+        EXPECT.store(self.0.wrapping_sub(1), Ordering::Relaxed);
+    }
+}
+
+fn captured(depth: usize) -> Task {
+    let mut tail = Task::pure(7);
+    for level in 0..depth {
+        let marker = Marker(level);
+        tail = Task::pure(0).flat_map(move |_| {
+            drop(marker);
+            tail
+        });
+    }
+    tail
+}
+
 fn main() {
     let lazy = Task::defer(|| { CALLS.fetch_add(1, Ordering::Relaxed); Ok(7) });
     assert!(CALLS.load(Ordering::Relaxed) == 0);
@@ -53,6 +83,25 @@ fn main() {
     let mut deep = Task::pure(0);
     for _ in 0..1_000_000 { deep = deep.flat_map(add); }
     assert!(deep.run() == Ok(1_000_000));
+    assert!(advance(0).run() == Ok(1_000_000));
+    assert!(captured(100_000).run() == Ok(7));
+    assert!(DROPS.load(Ordering::Relaxed) == 100_000);
+    // Given up before its first step, an effect built 100,000 levels deep in advance is dropped one level at a
+    // time, not by recursion (on a 256 KiB stack this trapped before), every level once, from the outermost in.
+    DROPS.store(0, Ordering::Relaxed);
+    let depth = 100_000usize;
+    OUT_OF_ORDER.store(0, Ordering::Relaxed);
+    EXPECT.store(depth - 1, Ordering::Relaxed);
+    assert!(captured(depth).run_until(|| true) == None);
+    assert!(DROPS.load(Ordering::Relaxed) == depth);
+    assert!(OUT_OF_ORDER.load(Ordering::Relaxed) == 0);
+    // Dropped without ever being run, the same.
+    DROPS.store(0, Ordering::Relaxed);
+    EXPECT.store(depth - 1, Ordering::Relaxed);
+    drop(captured(depth));
+    assert!(DROPS.load(Ordering::Relaxed) == depth);
+    assert!(OUT_OF_ORDER.load(Ordering::Relaxed) == 0);
+    println!("100,000 levels built in advance, given up: all dropped, outermost first, on a small stack");
     println!("checks passed");
     for _ in 0..6 {
         let start = Instant::now();
