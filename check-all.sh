@@ -73,4 +73,4 @@ RT
     "$work/$module"
   fi
 done
-echo "All three checks passed on $target"
+echo "All three behavioral checks passed on $target (--unproved). No implementation proofs were checked."
