@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+// Guaranteed release for rattle-effects (Miguel #5302), built only on the core's public API.
+//
+//   bracket(acquire, use, release): acquire runs first; if it succeeds, use runs with a Lease on the resource and
+//   release runs exactly once afterwards, whether use succeeded, failed with a typed error or the run was cancelled.
+//
+// How each exit releases:
+//   success         the step after use releases the resource, then gives back use's answer.
+//   typed error     the core skips that step and drops it in the same place; dropping its Releaser releases.
+//   cancellation    run_until returns None and drops the queue; that step is dropped with it, and dropping the
+//                   Releaser it owns releases the resource. This needs nothing from E (not even Any). Pending steps drop front to back, so inner resources
+//                   are released before outer ones, as on the other exits.
+//   panic           never. A panic in Rattle ends the process at once (effects-semantics.md); no Drop runs.
+// A failed acquire has nothing to release. Release is a plain function, not an effect: it cannot fail or be
+// cancelled, and it must not block for long. After release, the Lease answers None.
+use effects::Effect;
+use core::any::Any;
+use std::sync::{Arc, Mutex};
+
+type Slot<R> = Arc<Mutex<Option<R>>>;
+
+// The user's handle on the resource for the length of use. Cloning it does not keep the resource alive.
+pub struct Lease<R> { slot: Slot<R> }
+
+impl<R> Clone for Lease<R> {
+    fn clone(&self) -> Self { Lease { slot: self.slot.clone() } }
+}
+
+impl<R> Lease<R> {
+    // Some(answer) while the resource is held, None once it was released.
+    pub fn with<T, F: FnOnce(&mut R) -> T>(&self, f: F) -> Option<T> {
+        let mut held = self.slot.lock().unwrap();
+        match held.as_mut() { Some(r) => Some(f(r)), None => None }
+    }
+}
+
+// Owns the release; exactly one exists per acquired resource, so its drop is the last chance to release.
+struct Releaser<R, F: FnOnce(R)> { slot: Slot<R>, release: Option<F> }
+
+impl<R, F: FnOnce(R)> Releaser<R, F> {
+    fn release(&mut self) {
+        let taken = self.slot.lock().unwrap().take();
+        if let (Some(r), Some(f)) = (taken, self.release.take()) { f(r); }
+    }
+}
+
+impl<R, F: FnOnce(R)> Drop for Releaser<R, F> {
+    fn drop(&mut self) { self.release(); }
+}
+
+pub fn bracket<R: Any + Send + 'static, B: Any + Send + 'static, E: Send + 'static,
+    U: FnOnce(Lease<R>) -> Effect<B, E> + Send + 'static,
+    F: FnOnce(R) + Send + 'static>(
+    acquire: Effect<R, E>, use_: U, release: F,
+) -> Effect<B, E> {
+    acquire.flat_map(move |r: R| -> Effect<B, E> {
+        let slot: Slot<R> = Arc::new(Mutex::new(Some(r)));
+        let mut owner = Releaser { slot: slot.clone(), release: Some(release) };
+        // On success this step releases, then passes the answer on. On a typed error the core skips it and drops it
+        // at that same position, and dropping the Releaser releases; the error goes on unchanged.
+        use_(Lease { slot }).map(move |b: B| -> B { owner.release(); b })
+    })
+}

@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! Checks of `concurrent`. `check` runs them all; `check panic` shows what a panic in one side does.
+use concurrent::*;
+use effects::Effect;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+type End<A> = Ending<A, String>;
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+static OPENED: AtomicUsize = AtomicUsize::new(0);
+struct Door;
+fn door() -> Door { OPEN.fetch_add(1, Ordering::SeqCst); OPENED.fetch_add(1, Ordering::SeqCst); Door }
+impl Drop for Door { fn drop(&mut self) { OPEN.fetch_sub(1, Ordering::SeqCst); } }
+fn shut() { assert!(OPEN.load(Ordering::SeqCst) == 0, "a door was left open"); }
+
+fn ms(n: u64) -> Duration { Duration::from_millis(n) }
+/// A task that holds a door for that long and then ends as told.
+fn hold<A>(long: u64, end: End<A>) -> impl FnOnce(&Stop) -> End<A> {
+    move |s| { let _d = door(); match pause::<String>(s, ms(long)) { Ending::Value(()) => end, _ => Ending::Cancelled } }
+}
+fn failed<A>(why: &str) -> End<A> { Ending::Failed(why.to_string()) }
+fn timed<T>(f: impl FnOnce() -> T) -> (T, u128) { let t = Instant::now(); let x = f(); (x, t.elapsed().as_millis()) }
+fn threads() -> usize { std::fs::read_dir("/proc/self/task").unwrap().count() }
+/// Numbers that look random and are the same each run.
+fn next(seed: &mut u64) -> u64 { *seed ^= *seed << 13u32; *seed ^= *seed >> 7u32; *seed ^= *seed << 17u32; *seed }
+
+fn main() {
+    let s = Stop::new();
+    if std::env::args().nth(1).as_deref() == Some("panic") {
+        let r: End<(u32, u32)> = both(&s, hold(1000, Ending::Value(1)), |_| panic!("one side"));
+        println!("never printed {:?}", r); return;
+    }
+
+    // both: side by side, in order, the first failure in time, the other stopped and its door shut.
+    let (r, t) = timed(|| both(&s, hold(60, Ending::Value(1)), hold(60, Ending::Value("b")))); 
+    assert!(r == Ending::Value((1, "b")) && t >= 60 && t < 110, "both took {}", t); shut();
+    let (r, t) = timed(|| both(&s, hold::<u32>(2000, Ending::Value(1)), hold::<u32>(5, failed("b"))));
+    assert!(r == failed("b") && t < 200, "both waited {}", t); shut();
+    assert!(both(&s, hold::<u32>(5, failed("a")), hold::<u32>(80, failed("b"))) == failed("a"));
+    assert!(both(&s, hold::<u32>(40, failed("a")), hold::<u32>(5, failed("b"))) == failed("b")); shut();
+
+    // race: the first to end wins, by failing too; the loser is stopped and waited for.
+    let (r, t) = timed(|| race(&s, hold(2000, Ending::Value(1)), hold(5, Ending::Value("b"))));
+    assert!(r == Ending::Value(Won::Second("b")) && t < 200, "race waited {}", t); shut();
+    assert!(race(&s, hold::<u32>(5, failed("a")), hold::<u32>(2000, Ending::Value(2))) == failed("a")); shut();
+    // A side that gives up by itself does not win.
+    assert!(race(&s, |_| End::<u32>::Cancelled, hold(5, Ending::Value(2))) == Ending::Value(Won::Second(2)));
+    assert!(race(&s, |_| End::<u32>::Cancelled, |_| End::<u32>::Cancelled) == Ending::Cancelled);
+
+    // within: a value in time, no value in time, a failure, and a task that finished late has still finished.
+    assert!(within(&s, ms(500), hold(5, Ending::Value(1))) == Ending::Value(Some(1)));
+    let (r, t) = timed(|| within(&s, ms(20), hold(2000, Ending::Value(1))));
+    assert!(r == Ending::Value(None) && t >= 20 && t < 120, "within took {}", t); shut();
+    assert!(within(&s, ms(500), hold::<u32>(5, failed("x"))) == failed("x"));
+    assert!(within(&s, ms(5), |_| { std::thread::sleep(ms(20)); End::Value(7) }) == Ending::Value(Some(7)));
+    // The nearer of two limits decides, whichever is outside.
+    assert!(within(&s, ms(20), |s| within(s, ms(900), hold(2000, Ending::Value(1)))) == Ending::Value(None));
+    assert!(within(&s, ms(900), |s| within(s, ms(20), hold(2000, Ending::Value(1)))) == Ending::Value(Some(None)));
+    assert!(within(&s, Duration::MAX, |_| End::Value(1)) == Ending::Value(Some(1))); shut();
+
+    // The request goes down to every depth, and not up.
+    let (r, t) = timed(|| within(&s, ms(20), |s| both(s, |s| race(s, hold(2000, Ending::Value(1)), hold(2000, Ending::Value(2))),
+        |s| each(s, 3, vec![1, 2, 3, 4], |s, n| hold(2000, Ending::Value(n))(s)))));
+    assert!(matches!(r, Ending::Value(None)) && t < 200, "depth took {}", t); shut(); assert!(!s.asked());
+
+    // Effects as tasks: the interpreter sees the request between steps, and what the skipped steps hold is given back.
+    let steps = || { let mut e = Effect::<u32, String>::pure(0); for _ in 0..1000 { let d = door(); e = e.flat_map(move |n| { std::thread::sleep(ms(1)); drop(d); Effect::pure(n + 1) }); } e };
+    let (r, t) = timed(|| race(&s, |s| run(s, steps()), hold(15, Ending::Value("quick"))));
+    assert!(r == Ending::Value(Won::Second("quick")) && t < 300, "effect took {}", t); shut();
+    assert!(both(&s, |s| run(s, Effect::<u32, String>::pure(1).map(|n| n + 1)), |s| run(s, Effect::<u32, String>::fail("no".to_string()))) == failed("no"));
+
+    // each: order kept, never more hands than allowed, the first failure stops the rest, items not begun stay so.
+    let (now, most, begun) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let r = each(&s, 4, (0..40u64).collect(), |s, n| { let k = now.fetch_add(1, Ordering::SeqCst) + 1; most.fetch_max(k, Ordering::SeqCst); let r = hold((40 - n) % 5, Ending::Value(n * n))(s); now.fetch_sub(1, Ordering::SeqCst); r });
+    assert!(r == Ending::Value((0..40u64).map(|n| n * n).collect())); assert!(most.load(Ordering::SeqCst) == 4, "hands {}", most.load(Ordering::SeqCst));
+    let r: End<Vec<u32>> = each(&s, 2, (0..1000u32).collect(), |s, n| { begun.fetch_add(1, Ordering::SeqCst); if n == 5 { failed("five") } else { hold(1, Ending::Value(n))(s) } });
+    assert!(r == failed("five") && begun.load(Ordering::SeqCst) <= 8, "begun {}", begun.load(Ordering::SeqCst));
+    assert!(each(&s, 3, Vec::<u32>::new(), |_, n| End::Value(n)) == Ending::Value(vec![]));
+    assert!(each(&s, 0, vec![1u32, 2], |_, n| End::Value(n)) == Ending::Value(vec![1, 2])); shut();
+
+    // Tasks may borrow: both sides fill halves of what the caller owns.
+    let (mut left, mut right) = (vec![0u32; 1000], vec![0u32; 1000]);
+    let r: End<((), ())> = both(&s, |_| { left.fill(1); Ending::Value(()) }, |_| { right.fill(2); Ending::Value(()) });
+    assert!(r == Ending::Value(((), ())) && left[999] == 1 && right[999] == 2);
+
+    // Asked before it starts, a pause and an effect with steps do nothing; what finishes at once has finished.
+    let gone = Stop::new(); gone.ask();
+    assert!(pause::<u8>(&gone, ms(50)) == Ending::Cancelled);
+    let ran = Mutex::new(0);
+    assert!(each(&gone, 3, vec![1u32, 2, 3], |_, n| { *ran.lock().unwrap() += 1; End::Value(n) }) == Ending::Cancelled && *ran.lock().unwrap() == 0);
+
+    // Chance: stopped from outside at any moment, at three depths; every door shut, no thread left.
+    let mut seed = 88172645463325252u64; let mut ends = [0usize; 4]; let start = Instant::now(); let mut rounds = 0;
+    while start.elapsed() < Duration::from_secs(4) {
+        rounds += 1;
+        let (a, b, c, d, cut) = (next(&mut seed) % 4, next(&mut seed) % 4, next(&mut seed) % 4, next(&mut seed) % 4, next(&mut seed) % 6);
+        let e = |n: u64, k: u64| if k % 7 == 0 { failed("f") } else { End::Value(n) };
+        let outer = Stop::new();
+        let r = std::thread::scope(|sc| { sc.spawn(|| { std::thread::sleep(Duration::from_micros(cut * 700)); outer.ask(); });
+            both(&outer, |s| race(s, hold(a, e(1, a + b)), hold(b, e(2, a + c))), |s| within(s, ms(c), |s| each(s, 2, vec![a, b, d], |s, n| hold(n, e(n, d + n))(s)))) });
+        ends[match r { Ending::Value((_, Some(_))) => 0, Ending::Value((_, None)) => 1, Ending::Failed(_) => 2, Ending::Cancelled => 3 }] += 1;
+        shut();
+    }
+    assert!(ends.iter().all(|&n| n > 0), "endings {:?}", ends);
+    // The kernel may still be clearing away a thread that has been joined.
+    for _ in 0..100 { if threads() == 1 { break; } std::thread::sleep(ms(5)); }
+    assert!(threads() == 1, "threads left {}", threads());
+    println!("chance: {} rounds, all, late, failed, cancelled = {:?}; {} doors opened, all shut, one thread left", rounds, ends, OPENED.load(Ordering::SeqCst));
+
+    // A race that is even: one winner each time, and the answer is that side's.
+    let mut wins = [0usize; 2];
+    for _ in 0..5000 { match race(&s, |_| End::Value(1u8), |_| End::Value(2u8)) { Ending::Value(Won::First(1)) => wins[0] += 1, Ending::Value(Won::Second(2)) => wins[1] += 1, r => panic!("{:?}", r) } }
+    let t = Instant::now(); for _ in 0..5000 { let _ = both(&s, |_| End::Value(1u8), |_| End::Value(2u8)); }
+    println!("even races won by this thread and the other: {:?}; a both of two empty tasks costs {} us", wins, t.elapsed().as_micros() / 5000);
+    println!("concurrent ok");
+}

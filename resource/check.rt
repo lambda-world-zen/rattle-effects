@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+// Every exit releases exactly once, in order; a failed acquire releases nothing; a released lease answers None.
+use effects::{Effect, traverse};
+use resource::{bracket, Lease};
+use std::sync::{Arc, Mutex};
+
+type Task<A> = Effect<A, u8>;
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn note(log: &Log, s: &str) { log.lock().unwrap().push(s.to_string()); }
+fn seen(log: &Log) -> String { log.lock().unwrap().join(",") }
+
+// A resource is its name; acquiring and releasing it are written to the log.
+fn open(log: &Log, name: &'static str) -> Task<&'static str> {
+    let l = log.clone();
+    Task::defer(move || { note(&l, &format!("open {}", name)); Ok(name) })
+}
+fn close(log: &Log) -> impl FnOnce(&'static str) + Send + 'static {
+    let l = log.clone();
+    move |name| note(&l, &format!("close {}", name))
+}
+
+fn main() {
+    // Success: use's answer comes back after release.
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let l = log.clone();
+    let r = bracket(open(&log, "a"), move |lease: Lease<&'static str>| {
+        Task::defer(move || { note(&l, "use a"); Ok(lease.with(|n| n.len()).unwrap()) })
+    }, close(&log)).run();
+    assert!(r == Ok(1));
+    assert!(seen(&log) == "open a,use a,close a");
+
+    // Typed error in use: released, then the same error, and recover still sees it.
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let r = bracket(open(&log, "a"), |_| Task::<usize>::fail(7), close(&log))
+        .recover(|e| Task::pure(e as usize * 10)).run();
+    assert!(r == Ok(70));
+    assert!(seen(&log) == "open a,close a");
+
+    // Failed acquire: use never runs, nothing to release.
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let r = bracket(Task::<&'static str>::fail(3), |_| -> Task<usize> { panic!("use after failed acquire") }, close(&log)).run();
+    assert!(r == Err(3));
+    assert!(seen(&log) == "");
+
+    // Nesting: inner released before outer, on success and on an inner error.
+    for fails in [false, true] {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let (l, c) = (log.clone(), close(&log));
+        let r = bracket(open(&log, "outer"), move |_| {
+            bracket(open(&l, "inner"), move |_| if fails { Task::fail(5) } else { Task::pure(2usize) }, c)
+        }, close(&log)).run();
+        assert!(r == if fails { Err(5) } else { Ok(2) });
+        assert!(seen(&log) == "open outer,open inner,close inner,close outer");
+    }
+
+    // Cancellation in the middle of use, nested: both released, inner first, and the rest of use never runs.
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let (l, c) = (log.clone(), close(&log));
+    let stop = log.clone();
+    let r = bracket(open(&log, "outer"), move |_| {
+        let l2 = l.clone();
+        bracket(open(&l, "inner"), move |_| {
+            traverse(vec![1usize, 2, 3], move |n| { let l3 = l2.clone(); Task::defer(move || { note(&l3, &format!("step {}", n)); Ok(n) }) })
+        }, c)
+    }, close(&log)).run_until(move || seen(&stop).ends_with("step 1"));
+    assert!(r == None);
+    assert!(seen(&log) == "open outer,open inner,step 1,close inner,close outer");
+
+    // Cancellation before acquire runs: nothing opened, nothing to release.
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let r = bracket(open(&log, "a"), |_| Task::pure(1usize), close(&log)).run_until(|| true);
+    assert!(r == None && seen(&log) == "");
+
+    // A lease kept past release answers None, and cannot release twice.
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let kept: Arc<Mutex<Option<Lease<&'static str>>>> = Arc::new(Mutex::new(None));
+    let k = kept.clone();
+    assert!(bracket(open(&log, "a"), move |lease| { *k.lock().unwrap() = Some(lease); Task::pure(0usize) }, close(&log)).run() == Ok(0));
+    let late = kept.lock().unwrap().take().unwrap();
+    assert!(late.with(|n| n.len()) == None);
+    drop(late);
+    assert!(seen(&log) == "open a,close a");
+
+    // Never built, never run: dropping the effect acquires nothing and releases nothing.
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    drop(bracket(open(&log, "a"), |_| Task::pure(1usize), close(&log)));
+    assert!(seen(&log) == "");
+
+    // Many in a row on a small stack: 100,000 brackets chained, each released once.
+    let count = Arc::new(Mutex::new(0usize));
+    let mut chain = Task::pure(0usize);
+    for _ in 0..100_000 {
+        let c = count.clone();
+        chain = chain.flat_map(move |n| bracket(Task::pure(n), |lease| Task::pure(lease.with(|n| *n + 1).unwrap()),
+            move |_| { *c.lock().unwrap() += 1; }));
+    }
+    assert!(chain.run() == Ok(100_000));
+    assert!(*count.lock().unwrap() == 100_000);
+    println!("resource checks passed");
+}

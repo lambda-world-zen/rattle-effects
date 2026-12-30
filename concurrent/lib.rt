@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! Work side by side that can be asked to stop, and is always waited for.
+//!
+//! A task is a function that is given a `Stop` and gives an `Ending`. The functions here run tasks and are tasks'
+//! own building blocks, so they nest: `both(stop, |s| race(s, a, b), |s| run(s, effect))`. A task may borrow what
+//! outlives the call, since no thread outlives it.
+//!
+//! What holds for all of them:
+//! - They return only when every thread they started has ended. Nothing goes on behind the caller's back.
+//! - To stop is a request. A task sees it where it looks: `run` before each step of an effect, `pause` every 2 ms,
+//!   its own code by `stop.asked()`. A task that never looks is waited for without end, `within` included.
+//! - A task that is asked to stop leaves by returning, so whatever it holds is given back by `Drop` on the way.
+//! - A task that finishes although it was asked to stop has finished: its value or failure is not thrown away as
+//!   cancelled, except where another ending already decided the answer.
+//! - A panic in any task ends the whole program; so does a system that has no thread left to give.
+use effects::Effect;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How a task ended. A cancelled one gives neither a value nor a failure, and nobody recovers from it.
+#[derive(Debug, PartialEq)]
+pub enum Ending<A, E> { Value(A), Failed(E), Cancelled }
+
+/// Which side of a race came first.
+#[derive(Debug, PartialEq)]
+pub enum Won<A, B> { First(A), Second(B) }
+
+/// The request to stop. A child is asked when it is asked itself, when its time is up, or when its parent is asked.
+/// Asking a child asks nothing of its parent.
+pub struct Stop<'p> { asked: AtomicBool, until: Option<Instant>, parent: Option<&'p Stop<'p>> }
+
+impl<'p> Stop<'p> {
+    pub fn new() -> Stop<'static> { Stop { asked: AtomicBool::new(false), until: None, parent: None } }
+    fn child(&'p self, until: Option<Instant>) -> Stop<'p> { Stop { asked: AtomicBool::new(false), until, parent: Some(self) } }
+    pub fn ask(&self) { self.asked.store(true, Ordering::Release); }
+    pub fn asked(&self) -> bool {
+        self.asked.load(Ordering::Acquire)
+            || match self.until { Some(t) => Instant::now() >= t, None => false }
+            || match self.parent { Some(p) => p.asked(), None => false }
+    }
+}
+
+/// Runs an effect here, looking at the request before each of its steps.
+pub fn run<A: std::any::Any + Send + 'static, E: Send + 'static>(stop: &Stop, effect: Effect<A, E>) -> Ending<A, E> {
+    match effect.run_until(|| stop.asked()) {
+        Some(Ok(a)) => Ending::Value(a),
+        Some(Err(e)) => Ending::Failed(e),
+        None => Ending::Cancelled,
+    }
+}
+
+/// Waits that long, or until asked to stop.
+pub fn pause<E>(stop: &Stop, long: Duration) -> Ending<(), E> {
+    let start = Instant::now();
+    loop {
+        let gone = start.elapsed();
+        if gone >= long { return Ending::Value(()); }
+        if stop.asked() { return Ending::Cancelled; }
+        thread::sleep((long - gone).min(Duration::from_millis(2)));
+    }
+}
+
+/// Both at once, the first in this thread. The first side in time to end
+/// without a value is the answer, and the other is asked to stop; what it ends with then is dropped, a failure too.
+pub fn both<A: Send, B: Send, E: Send>(
+    stop: &Stop, a: impl FnOnce(&Stop) -> Ending<A, E> + Send, b: impl FnOnce(&Stop) -> Ending<B, E> + Send,
+) -> Ending<(A, B), E> {
+    let mine = stop.child(None);
+    let early = AtomicU8::new(0); // which side ended without a value first: 1 or 2
+    let (x, y) = thread::scope(|s| {
+        let other = s.spawn(|| watched(&mine, &early, 2, b));
+        let x = watched(&mine, &early, 1, a);
+        (x, other.join().unwrap())
+    });
+    match (x, y) {
+        (Ending::Value(a), Ending::Value(b)) => Ending::Value((a, b)),
+        (x, y) => if early.load(Ordering::Acquire) == 1 { without_value(x) } else { without_value(y) },
+    }
+}
+
+fn watched<A, E>(stop: &Stop, early: &AtomicU8, side: u8, task: impl FnOnce(&Stop) -> Ending<A, E>) -> Ending<A, E> {
+    let end = task(stop);
+    if !matches!(end, Ending::Value(_)) {
+        let _ = early.compare_exchange(0, side, Ordering::AcqRel, Ordering::Acquire);
+        stop.ask();
+    }
+    end
+}
+
+fn without_value<A, B, E>(end: Ending<A, E>) -> Ending<B, E> {
+    match end { Ending::Failed(e) => Ending::Failed(e), _ => Ending::Cancelled }
+}
+
+/// The first to end with a value or a failure is the answer. The other is asked to stop, waited for, and its ending
+/// dropped. A side that ends cancelled does not win; if both do, so does the race.
+pub fn race<A: Send, B: Send, E: Send>(
+    stop: &Stop, a: impl FnOnce(&Stop) -> Ending<A, E> + Send, b: impl FnOnce(&Stop) -> Ending<B, E> + Send,
+) -> Ending<Won<A, B>, E> {
+    let mine = stop.child(None);
+    let first = AtomicU8::new(0);
+    let (x, y) = thread::scope(|s| {
+        let other = s.spawn(|| raced(&mine, &first, 2, b));
+        let x = raced(&mine, &first, 1, a);
+        (x, other.join().unwrap())
+    });
+    match first.load(Ordering::Acquire) {
+        0 => Ending::Cancelled,
+        1 => match x { Ending::Value(a) => Ending::Value(Won::First(a)), end => without_value(end) },
+        _ => match y { Ending::Value(b) => Ending::Value(Won::Second(b)), end => without_value(end) },
+    }
+}
+
+fn raced<A, E>(stop: &Stop, first: &AtomicU8, side: u8, task: impl FnOnce(&Stop) -> Ending<A, E>) -> Ending<A, E> {
+    let end = task(stop);
+    if !matches!(end, Ending::Cancelled) {
+        let _ = first.compare_exchange(0, side, Ordering::AcqRel, Ordering::Acquire);
+        stop.ask();
+    }
+    end
+}
+
+/// The task, asked to stop when its time is up: `None` if that is how it ended. It takes no thread. It bounds when
+/// the task is asked, not when it answers.
+pub fn within<A, E>(stop: &Stop, long: Duration, task: impl FnOnce(&Stop) -> Ending<A, E>) -> Ending<Option<A>, E> {
+    let Some(until) = Instant::now().checked_add(long) else {
+        return match task(stop) { Ending::Value(a) => Ending::Value(Some(a)), end => without_value(end) };
+    };
+    let mine = stop.child(Some(until));
+    match task(&mine) {
+        Ending::Value(a) => Ending::Value(Some(a)),
+        Ending::Failed(e) => Ending::Failed(e),
+        Ending::Cancelled => if !stop.asked() && Instant::now() >= until { Ending::Value(None) } else { Ending::Cancelled },
+    }
+}
+
+/// The same for every item, on at most `hands` threads, this one among them; the values in the items' order. The
+/// first failure in time is the answer: tasks at work are asked to stop, and items not yet begun never are.
+pub fn each<T: Send, A: Send, E: Send>(
+    stop: &Stop, hands: usize, items: Vec<T>, task: impl Fn(&Stop, T) -> Ending<A, E> + Sync,
+) -> Ending<Vec<A>, E> {
+    let count = items.len();
+    let mine = stop.child(None);
+    let left = Mutex::new(items.into_iter().enumerate());
+    let early = Mutex::new(None::<Ending<Vec<A>, E>>);
+    let done = Mutex::new(Vec::<(usize, A)>::with_capacity(count));
+    let hand = || loop {
+        let Some((at, item)) = left.lock().unwrap().next() else { return; };
+        if mine.asked() { return; } // taken up, not begun: a value will be missing
+        match task(&mine, item) {
+            Ending::Value(a) => done.lock().unwrap().push((at, a)),
+            end => {
+                let mut e = early.lock().unwrap();
+                if e.is_none() { *e = Some(without_value(end)); }
+                mine.ask();
+                return;
+            }
+        }
+    };
+    thread::scope(|s| {
+        for _ in 1..hands.max(1).min(count) { s.spawn(|| hand()); }
+        hand();
+    });
+    if let Some(end) = early.into_inner().unwrap() { return end; }
+    let mut values = done.into_inner().unwrap();
+    if values.len() != count { return Ending::Cancelled; }
+    values.sort_by_key(|v| v.0);
+    Ending::Value(values.into_iter().map(|v| v.1).collect())
+}
