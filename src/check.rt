@@ -1,0 +1,53 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use effects::{Effect, traverse, sequence};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+type Task = Effect<usize, u8>;
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn add(n: usize) -> Task { Task::pure(n + 1) }
+fn twice(n: usize) -> Task { Task::pure(n * 2) }
+
+fn main() {
+    let lazy = Task::defer(|| { CALLS.fetch_add(1, Ordering::Relaxed); Ok(7) });
+    assert!(CALLS.load(Ordering::Relaxed) == 0);
+    assert!(lazy.map(|n| n == 7).run() == Ok(true));
+    assert!(CALLS.load(Ordering::Relaxed) == 1);
+    assert!(Task::fail(9).map(|_| 4).run() == Err(9));
+    assert!(Task::fail(9).recover(|e| Task::pure(e as usize)).run() == Ok(9));
+    assert!(Task::pure(1).recover(|_| panic!("recover")).run() == Ok(1));
+    assert!(Task::fail(1).recover(|_| panic!("cancel")).run_until(|| true) == None);
+    for n in 0..256 {
+        assert!(Task::pure(n).map(|x| x).run() == Ok(n));
+        assert!(Task::pure(n).flat_map(add).run() == add(n).run());
+        assert!(add(n).flat_map(Task::pure).run() == add(n).run());
+        assert!(add(n).flat_map(twice).flat_map(add).run() ==
+            add(n).flat_map(|x| twice(x).flat_map(add)).run());
+    }
+    assert!(sequence(vec![add(1), twice(3)]).run() == Ok(vec![2,6]));
+    assert!(traverse(vec![1,2,3], |n| match n {
+        1 => add(n), 2 => Task::fail(17), _ => panic!("late traversal"),
+    }).run() == Err(17));
+    CALLS.store(0, Ordering::Relaxed);
+    let batch = traverse(vec![1,2,3], |n| Task::defer(move || {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        Ok(n)
+    }));
+    assert!(batch.run_until(|| CALLS.load(Ordering::Relaxed) == 1) == None);
+    assert!(CALLS.load(Ordering::Relaxed) == 1);
+    let mut deep = Task::pure(0);
+    for _ in 0..1_000_000 { deep = deep.flat_map(add); }
+    assert!(deep.run() == Ok(1_000_000));
+    println!("checks passed");
+    for _ in 0..6 {
+        let start = Instant::now();
+        let mut sum = 0;
+        for n in 0..100_000 {
+            sum += Task::pure(n).flat_map(add).map(|x| x * 2).run().unwrap();
+        }
+        assert!(sum == 10_000_100_000);
+        println!("100000 chains ns {}", start.elapsed().as_nanos());
+    }
+}
