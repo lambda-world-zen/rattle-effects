@@ -8,8 +8,11 @@
 // How each exit releases:
 //   success         the step after use releases the resource, then gives back use's answer.
 //   typed error     the core skips that step and drops it in the same place; dropping its Releaser releases.
-//   cancellation    run_until returns None and drops the queue; that step is dropped with it, and dropping the
-//                   Releaser it owns releases the resource. This needs nothing from E (not even Any). Pending steps drop front to back, so inner resources
+//   cancellation    acquire, however many steps it takes, and the step that hands its result to a Releaser run as
+//                   one uncancellable region (Effect::acquiring), so a request to stop is seen either before acquire
+//                   starts (nothing to release) or once the Releaser exists. Then run_until returns None and drops
+//                   the queue; the step after use is dropped with it, and dropping the Releaser it owns releases.
+//                   This needs nothing from E (not even Any). Pending steps drop front to back, so inner resources
 //                   are released before outer ones, as on the other exits.
 //   panic           never. A panic in Rattle ends the process at once (effects-semantics.md); no Drop runs.
 // A failed acquire has nothing to release. Release is a plain function, not an effect: it cannot fail or be
@@ -54,7 +57,8 @@ pub fn bracket<R: Any + Send + 'static, B: Any + Send + 'static, E: Send + 'stat
     F: FnOnce(R) + Send + 'static>(
     acquire: Effect<R, E>, use_: U, release: F,
 ) -> Effect<B, E> {
-    acquire.flat_map(move |r: R| -> Effect<B, E> {
+    // acquiring: no cancellation from acquire's first step until the Releaser below owns the resource.
+    acquire.acquiring(move |r: R| -> Effect<B, E> {
         let slot: Slot<R> = Arc::new(Mutex::new(Some(r)));
         let mut owner = Releaser { slot: slot.clone(), release: Some(release) };
         // On success this step releases, then passes the answer on. On a typed error the core skips it and drops it

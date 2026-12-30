@@ -37,6 +37,19 @@ fn main() {
     }));
     assert!(batch.run_until(|| CALLS.load(Ordering::Relaxed) == 1) == None);
     assert!(CALLS.load(Ordering::Relaxed) == 1);
+    // Law 14: an effect with no step left has finished, and gives its ending even if asked to stop.
+    assert!(Task::pure(5).run_until(|| true) == Some(Ok(5)));
+    assert!(Task::fail(9).run_until(|| true) == Some(Err(9)));
+    CALLS.store(0, Ordering::Relaxed);
+    let last = Task::pure(1).flat_map(|n| Task::defer(move || { CALLS.fetch_add(1, Ordering::Relaxed); Ok(n + 1) }));
+    assert!(last.run_until(|| CALLS.load(Ordering::Relaxed) == 1) == Some(Ok(2)));
+    // An acquiring region: once started it is not stopped until its continuation has run; what that returns is.
+    CALLS.store(0, Ordering::Relaxed);
+    let region = Task::defer(|| { CALLS.fetch_add(1, Ordering::Relaxed); Ok(1) })
+        .flat_map(|n| Task::defer(move || { CALLS.fetch_add(1, Ordering::Relaxed); Ok(n + 1) }))
+        .acquiring(|n| { CALLS.fetch_add(10, Ordering::Relaxed); Task::pure(n).flat_map(|n| Task::defer(move || { CALLS.fetch_add(100, Ordering::Relaxed); Ok(n) })) });
+    assert!(region.run_until(|| CALLS.load(Ordering::Relaxed) >= 1) == None);
+    assert!(CALLS.load(Ordering::Relaxed) == 12);
     let mut deep = Task::pure(0);
     for _ in 0..1_000_000 { deep = deep.flat_map(add); }
     assert!(deep.run() == Ok(1_000_000));

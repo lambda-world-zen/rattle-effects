@@ -9,8 +9,13 @@ One-shot effects, scoped resources and concurrent tasks for Rattle.
 | `concurrent` | [concurrent/lib.rt](concurrent/lib.rt) | Pass a shared stop request to scoped tasks with `both`, `race`, `within` and bounded `each`. See [examples and limits](concurrent/README.md). |
 
 `run` consumes the effect and returns a `Result`. `run_until` returns
-`None` on cancellation. It polls before inspecting the queue, so a stop
-requested during the final step can still supersede a completed result.
+`None` on cancellation. An effect with no step left has finished and
+returns its result even if a stop was requested (law 14).
+`acquire.acquiring(then)` runs every step of `acquire`, and then `then`,
+as one region that cannot be cancelled. A stop requested before
+`acquire` starts still stops it, and whatever `then` returns can be
+cancelled. `bracket` relies on this, so a stop can't land between
+acquiring a resource and owning its release.
 Tasks stop cooperatively. A timeout can wait for a blocking task, and a
 process abort or panic prevents cleanup.
 

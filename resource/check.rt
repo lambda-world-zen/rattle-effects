@@ -73,6 +73,51 @@ fn main() {
     let r = bracket(open(&log, "a"), |_| Task::pure(1usize), close(&log)).run_until(|| true);
     assert!(r == None && seen(&log) == "");
 
+
+    // The gap after acquire (T51): a request to stop that comes the moment acquire has finished still releases.
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let stop = log.clone();
+    let r = bracket(open(&log, "a"), |_| Task::pure(1usize), close(&log)).run_until(move || seen(&stop) == "open a");
+    assert!(r == None && seen(&log) == "open a,close a");
+
+    // Every boundary: nested brackets, each acquire taking several steps, use taking several; the run is stopped at
+    // the k-th time it asks, for every k until it finishes. Whatever was opened is closed exactly once, inner first,
+    // and an acquire that started always finishes (its steps cannot be cut in half).
+    let mut k = 0usize;
+    loop {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let asked = Arc::new(Mutex::new(0usize));
+        let a = asked.clone();
+        let slow = |log: &Log, name: &'static str| -> Task<&'static str> {
+            let (l1, l2) = (log.clone(), log.clone());
+            Task::defer(move || { note(&l1, &format!("start {}", name)); Ok(()) })
+                .flat_map(move |_| open(&l2, name))
+                .map(move |n| n)
+        };
+        let (l, c) = (log.clone(), close(&log));
+        let inner = slow(&log, "inner");
+        let r = bracket(slow(&log, "outer"), move |_| {
+            let l2 = l.clone();
+            bracket(inner, move |_| traverse(vec![1usize, 2, 3], move |n| {
+                let l3 = l2.clone(); Task::defer(move || { note(&l3, &format!("step {}", n)); Ok(n) }) }).map(|v| v.len()), c)
+        }, close(&log)).run_until(move || { let mut n = a.lock().unwrap(); *n += 1; *n > k });
+        let s = seen(&log);
+        for name in ["outer", "inner"] {
+            let opened = s.matches(&format!("open {}", name)).count();
+            assert!(s.matches(&format!("start {}", name)).count() == opened);
+            assert!(s.matches(&format!("close {}", name)).count() == opened && opened <= 1);
+        }
+        if s.contains("open inner") { assert!(s.find("close inner").unwrap() < s.find("close outer").unwrap()); }
+        if r.is_some() {
+            assert!(r == Some(Ok(3)));
+            assert!(s == "start outer,open outer,start inner,open inner,step 1,step 2,step 3,close inner,close outer");
+            break;
+        }
+        k += 1;
+    }
+    assert!(k > 3);
+    println!("every cancellation boundary released: {} stopping points", k);
+
     // A lease kept past release answers None, and cannot release twice.
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let kept: Arc<Mutex<Option<Lease<&'static str>>>> = Arc::new(Mutex::new(None));
